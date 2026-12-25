@@ -219,12 +219,20 @@ _PARQUET_ENGINES: list[JsonValue] = [
 _RENAME_COLS_STR = ".rename(columns=str)"
 
 
-def _dtype_backend_field() -> Any:
+def _dtype_backend_field(*, allow_default: bool = True) -> Any:
     return Field(
         "pyarrow",
         title=N_("Data types"),
         description=N_("Storage backend for the loaded columns."),
-        json_schema_extra=dict(DTYPE_BACKEND_HINTS),
+        json_schema_extra={
+            "choices": [
+                [None, N_("Default")],
+                ["pyarrow", N_("PyArrow (recommended)")],
+                ["numpy_nullable", N_("NumPy (nullable)")],
+            ]
+        }
+        if allow_default
+        else dict(DTYPE_BACKEND_HINTS),
     )
 
 
@@ -327,6 +335,20 @@ class ReadOp(base.CallOp):
     supports_file_compression: ClassVar[bool] = False
 
     @classmethod
+    def params_from_call(cls, args: list[Any], kwargs: dict[str, Any]) -> base.Params | None:
+        """An omitted backend in imported pandas code means pandas' own default."""
+        if "dtype_backend" in kwargs and kwargs["dtype_backend"] is None:
+            return None  # explicit None is not a valid pandas backend
+        return super().params_from_call(args, {"dtype_backend": None, **kwargs})
+
+    @classmethod
+    def call_args(cls, params: base.Params) -> tuple[list[Any], dict[str, Any]]:
+        args, kwargs = super().call_args(params)
+        if kwargs.get("dtype_backend") is None:
+            kwargs.pop("dtype_backend", None)
+        return args, kwargs
+
+    @classmethod
     def _needs_str_columns(cls, params: Any) -> bool:
         """True when pandas yields integer column names that must be converted to strings."""
         return False
@@ -413,7 +435,7 @@ class ReadCsv(ReadOp):
             ge=1,
             json_schema_extra={"none_text": N_("None")},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field()
         # --- advanced options ----------------------------------------------------------
         thousands: str | None = Field(
             None,
@@ -741,7 +763,7 @@ class ReadParquet(ReadOp):
             description=N_("Subset of columns to read (leave empty to read all columns)."),
             json_schema_extra={"widget": "file_columns", "empty_as_none": True},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field()
         engine: ParquetEngine | None = Field(
             None,
             title=N_("Engine"),
@@ -793,7 +815,7 @@ class ReadFeather(ReadOp):
             description=N_("Subset of columns to read (leave empty to read all columns)."),
             json_schema_extra={"widget": "file_columns", "empty_as_none": True},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field()
         use_threads: bool = Field(
             True,
             title=N_("Use multiple threads"),
@@ -857,7 +879,7 @@ class ReadJson(ReadOp):
             description=N_("Character encoding of the file (Auto uses UTF-8)."),
             json_schema_extra={"choices": _CSV_ENCODINGS, "editable": True},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field()
         # --- advanced options ----------------------------------------------------------
         compression: CompressionMode = Field(
             "infer",
@@ -980,7 +1002,7 @@ class ReadExcel(ReadOp):
             ge=1,
             json_schema_extra={"none_text": N_("None")},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field()
         # --- advanced options ----------------------------------------------------------
         usecols: str | list[str] | list[int] | None = Field(
             None,
@@ -1224,7 +1246,7 @@ class ReadClipboard(ReadOp):
             description=N_("Row containing column names (0-based, after skipped rows)."),
             json_schema_extra={"widget": "csv_header"},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field()
         # --- advanced options ----------------------------------------------------------
         thousands: str | None = Field(
             None,
@@ -1331,7 +1353,7 @@ class ReadSqlite(base.Op):
     class Params(base.Params):
         path: str = Field(title=N_("File"), json_schema_extra={"widget": "file"})
         query: str = Field(title=N_("Query"), examples=["SELECT * FROM my_table"])
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field()
         # --- advanced options ----------------------------------------------------------
         coerce_float: bool = Field(
             True,
@@ -1375,6 +1397,8 @@ class ReadSqlite(base.Op):
         _args, kwargs = base.call_arguments(
             params, positional=(), always=("dtype_backend",), skip=("path", "query")
         )
+        if kwargs.get("dtype_backend") is None:
+            kwargs.pop("dtype_backend", None)
         return kwargs
 
     @classmethod
@@ -1437,6 +1461,9 @@ class ReadSqlite(base.Op):
             kwargs = {kw.arg: base.literal_value(kw.value) for kw in value.keywords if kw.arg}
         except ValueError:
             return None
+        if "dtype_backend" in kwargs and kwargs["dtype_backend"] is None:
+            return None
+        kwargs.setdefault("dtype_backend", None)
         params = cls.Params(path=path, query=query, **kwargs)
         expected = ast.parse(cls.to_code(params, [], assign[0], con=con_var.id)).body[0]
         if ast.dump(expected) != ast.dump(stmt):
@@ -1529,7 +1556,7 @@ class ReadVegaDataset(base.Op):
             min_length=1,
             json_schema_extra={"widget": "vega_dataset"},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend = _dtype_backend_field(allow_default=False)
 
     @classmethod
     def apply(cls, params: Params, *inputs: Frame) -> Frame:
@@ -1568,6 +1595,7 @@ class ReadVegaDataset(base.Op):
             return None
         if not isinstance(dataset, str) or not set(kwargs) <= {"dtype_backend"}:
             return None
+        kwargs.setdefault("dtype_backend", "numpy_nullable")
         return base.Match(cls.Params(dataset=dataset, **kwargs), (), output)
 
 

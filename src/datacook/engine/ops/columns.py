@@ -270,6 +270,11 @@ class ConvertDtypes(base.CallOp):
     class Params(base.Params):
         dtype_backend: Literal["pyarrow", "numpy_nullable"] = Field("pyarrow", title=N_("Backend"))
 
+    @classmethod
+    def params_from_call(cls, args: list[Any], kwargs: dict[str, Any]) -> base.Params | None:
+        """An imported pandas call uses its default unless a backend was supplied."""
+        return super().params_from_call(args, {"dtype_backend": "numpy_nullable", **kwargs})
+
 
 class Downcast(base.Op):
     id = "downcast"

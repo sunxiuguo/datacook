@@ -364,3 +364,19 @@ def test_values_inside_a_column_map_get_their_own_error(qapp) -> None:
     empty = {"type": "too_short", "loc": ("columns",), "msg": "", "input": {}}
     empty["ctx"] = {"min_length": 1}
     assert form.error_text(empty, spec) == "Fill in at least one row."  # ty: ignore[invalid-argument-type]
+
+
+def test_reader_pandas_default_is_selectable(qtbot, tmp_path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text("a\n1\n", encoding="utf-8")
+    params = sources.ReadCsv.Params(path=str(path), dtype_backend=None)
+    form = ParamsForm(params, debounce_ms=0, widget_factories=form_factories(lambda _i: []))
+    qtbot.addWidget(form)
+    editor = form.get_editor("dtype_backend")
+    assert isinstance(editor, pydanticform.ChoiceEditor)
+    assert editor.get_value() is None
+    assert form.get_value() == params
+    editor.set_value("pyarrow")
+    assert form.get_value() == params.model_copy(update={"dtype_backend": "pyarrow"})
+    editor.set_value(None)
+    assert form.get_value() == params
