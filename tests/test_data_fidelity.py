@@ -6,7 +6,7 @@ import gzip
 import json
 import os
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 import zipfile
 
 import pandas as pd
@@ -755,3 +755,190 @@ def test_split_code_without_strip_stays_custom_code(session: Session) -> None:
         'df = df.assign(**df["s"].str.split(expand=True).add_prefix("s_"))\n'
     )
     assert parser.parse(code, session.registry).records[1].op_id == "custom_code"
+
+
+@pytest.mark.parametrize("number", [SNOWFLAKE, -SNOWFLAKE, 2**53 + 1, 2**63 + 1])
+def test_inline_data_keeps_long_integer_digits(session: Session, number: int) -> None:
+    record = sources.InlineData.record(data={"id": [number, None], "small": [1, None]})
+    frame = compute(session, record)
+    assert int(frame.iat[0, 0]) == number
+    assert frame["id"].isna().tolist() == [False, True]
+    assert frame["small"].tolist()[0] == 1
+
+
+@pytest.mark.parametrize("backend", ["pyarrow", "numpy_nullable"])
+@pytest.mark.parametrize("number", [SNOWFLAKE, -SNOWFLAKE, 2**53 + 1, 2**63 + 1])
+def test_convert_dtypes_never_rounds_long_object_ids(
+    backend: Literal["pyarrow", "numpy_nullable"], number: int
+) -> None:
+    original = pd.DataFrame({"id": pd.Series([number, None], dtype=object)})
+    params = columns.ConvertDtypes.Params(dtype_backend=backend)
+    with pytest.raises(OpError, match="would become"):
+        columns.ConvertDtypes.apply(params, original)
+    assert original.iat[0, 0] == number
+    namespace = {"pd": pd, "df": original}
+    with pytest.raises(ValueError, match="would become"):
+        exec(columns.ConvertDtypes.to_code(params, ["df"], "df"), namespace)
+
+
+@pytest.mark.parametrize("backend", ["pyarrow", "numpy_nullable"])
+def test_convert_dtypes_keeps_correct_values_and_roundtrips(
+    session: Session, backend: Literal["pyarrow", "numpy_nullable"]
+) -> None:
+    record = sources.InlineData.record(data={"id": [2**53, None], "text": [str(SNOWFLAKE), None]})
+    parent = session.add(record)
+    result = compute(session, columns.ConvertDtypes.record(dtype_backend=backend), parent)
+    assert int(result.iat[0, 0]) == 2**53
+    assert result.iat[0, 1] == str(SNOWFLAKE)
+
+
+@pytest.mark.parametrize("backend", ["pyarrow", "numpy_nullable"])
+def test_convert_dtypes_checks_duplicate_names_by_position(
+    backend: Literal["pyarrow", "numpy_nullable"],
+) -> None:
+    frame = pd.concat(
+        [pd.Series([1, None], dtype=object), pd.Series([SNOWFLAKE, None], dtype=object)], axis=1
+    )
+    frame.columns = ["id", "id"]
+    params = columns.ConvertDtypes.Params(dtype_backend=backend)
+    with pytest.raises(OpError, match="would become"):
+        columns.ConvertDtypes.apply(params, frame)
+    assert frame.iat[0, 1] == SNOWFLAKE
+    code = columns.ConvertDtypes.to_code_block(
+        params, ["converted"], "converted", {"converted", "position", "original", "inferred"}
+    )
+    namespace = {"pd": pd, "converted": frame}
+    with pytest.raises(ValueError, match="would become"):
+        exec(code, namespace)
+    assert namespace["converted"] is frame
+
+
+@pytest.mark.parametrize("backend", ["pyarrow", "numpy_nullable"])
+def test_convert_dtypes_does_not_refuse_exact_large_ints(
+    backend: Literal["pyarrow", "numpy_nullable"],
+) -> None:
+    number = 2**53 + 2
+    frame = pd.DataFrame({"id": pd.Series([number, None], dtype=object)})
+    params = columns.ConvertDtypes.Params(dtype_backend=backend)
+    result = columns.ConvertDtypes.apply(params, frame)
+    assert int(result.iat[0, 0]) == number
+    namespace: dict[str, Any] = {"pd": pd, "df": frame}
+    exec(columns.ConvertDtypes.to_code(params, ["df"], "out"), namespace)
+    pd.testing.assert_frame_equal(result, namespace["out"])
+
+
+def test_inline_data_refuses_unsafe_mixed_numeric_values() -> None:
+    params = sources.InlineData.Params(data={"id": [SNOWFLAKE, 1.25, None]})
+    with pytest.raises(OpError, match="cannot preserve long integer digits"):
+        sources.InlineData.apply(params)
+    code = sources.InlineData.to_code(params, [], "df")
+    with pytest.raises((TypeError, ValueError, OverflowError)):
+        exec(code, {"pd": pd})
+
+
+def test_inline_data_preserves_large_ids_with_whole_float_and_missing(session: Session) -> None:
+    result = compute(session, sources.InlineData.record(data={"id": [SNOWFLAKE, 1.0, None]}))
+    assert int(result.iat[0, 0]) == SNOWFLAKE
+    assert int(result.iat[1, 0]) == 1
+
+
+@pytest.mark.parametrize("number", [SNOWFLAKE, 2**53 + 2])
+def test_convert_dtypes_numpy_preserves_unmappable_arrow_types_with_long_ids(
+    session: Session, number: int
+) -> None:
+    """#170 must not undo #120 when risky object IDs and Arrow dates/decimals coexist."""
+    from datacook.engine.ops.code import CustomCode
+
+    parent = session.add(sources.InlineData.record(data={"normal": [1, 2]}))
+    fixture = session.add(
+        CustomCode.record(
+            code=(
+                "import datetime as dt\nimport decimal\nimport pyarrow as pa\n"
+                f'df["id"] = pd.Series([{number}, None], dtype=object)\n'
+                'df["date"] = pd.Series([dt.date(2024, 1, 1), None], dtype="date32[pyarrow]")\n'
+                'df["amount"] = pd.Series([decimal.Decimal("1.23"), None], '
+                "dtype=pd.ArrowDtype(pa.decimal128(10, 2)))"
+            )
+        ),
+        [parent.id],
+    )
+    source = session.materialize(fixture.id)
+    record = columns.ConvertDtypes.record(dtype_backend="numpy_nullable")
+    node = session.add(record, [fixture.id])
+    code = session.code([node.id])
+    assert parser.parse(code, session.registry).records[-1] == record
+    if number == SNOWFLAKE:
+        with pytest.raises(OpError, match="would become"):
+            session.materialize(node.id)
+        with pytest.raises(ValueError, match="would become"):
+            exec(code, {})
+        with Session() as imported:
+            imported_nodes = imported.import_script(code)
+            assert imported_nodes[-1].record == record
+            with pytest.raises(OpError, match="would become"):
+                imported.materialize(imported_nodes[-1].id)
+    else:
+        result = session.materialize(node.id)
+        namespace: dict[str, Any] = {}
+        exec(code, namespace)
+        pd.testing.assert_frame_equal(result, namespace["df"])
+        with Session() as imported:
+            imported_nodes = imported.import_script(code)
+            assert imported_nodes[-1].record == record
+            pd.testing.assert_frame_equal(result, imported.materialize(imported_nodes[-1].id))
+        assert int(result.loc[0, "id"]) == number
+        assert result["id"].isna().tolist() == [False, True]
+        assert str(result["normal"].dtype) == "Int64"
+        pd.testing.assert_series_equal(result["date"], source["date"])
+        pd.testing.assert_series_equal(result["amount"], source["amount"])
+    assert source.loc[0, "id"] == number
+    assert str(source["normal"].dtype) == "int64[pyarrow]"
+
+
+def test_convert_dtypes_legacy_numpy_block_remains_reimportable() -> None:
+    """Scripts generated by the #120 fix retain recognised operation identity."""
+    old = (
+        "df = df.copy(deep=False)\n"
+        "for i, column in df.set_axis(range(df.shape[1]), axis=1).items():\n"
+        "    if not isinstance(column.dtype, pd.ArrowDtype)"
+        " or str(column.dtype.pyarrow_dtype) in (\n"
+        '        "int8", "int16", "int32", "int64",\n'
+        '        "uint8", "uint16", "uint32", "uint64",\n'
+        '        "bool", "float", "double", "string", "large_string",\n'
+        "    ):\n"
+        '        df.isetitem(i, column.convert_dtypes(dtype_backend="numpy_nullable"))'
+    )
+    from datacook.engine import default_ops
+
+    assert parser.parse(old, default_ops(), inputs=["df"]).records == [
+        columns.ConvertDtypes.record(dtype_backend="numpy_nullable")
+    ]
+
+
+def test_convert_dtypes_numpy_guard_locals_do_not_overwrite_bound_names() -> None:
+    """The positional #120 loop and the #170 guard both use fresh script locals."""
+    from datacook.engine import default_ops
+
+    names = {"converted", "position", "original", "inferred", "column"}
+    frame = pd.DataFrame({"id": pd.Series([2**53 + 2, None], dtype=object)})
+    params = columns.ConvertDtypes.Params(dtype_backend="numpy_nullable")
+    code = columns.ConvertDtypes.to_code_block(params, ["converted"], "converted", names.copy())
+    namespace: dict[str, Any] = {
+        "pd": pd,
+        "converted": frame,
+        "position": 17,
+        "original": 18,
+        "inferred": 19,
+        "column": 20,
+    }
+    exec(code, namespace)
+    assert [namespace[n] for n in ("position", "original", "inferred", "column")] == [
+        17,
+        18,
+        19,
+        20,
+    ]
+    assert namespace["converted"].iat[0, 0] == 2**53 + 2
+    assert parser.parse(code, default_ops(), inputs=sorted(names)).records == [
+        columns.ConvertDtypes.record(dtype_backend="numpy_nullable")
+    ]

@@ -340,13 +340,14 @@ NULLABLE_ARROW_TYPES = (
 """Arrow types that pandas' `convert_dtypes(dtype_backend="numpy_nullable")` maps."""
 _NULLABLE_ARROW_SET = frozenset(NULLABLE_ARROW_TYPES)
 _NULLABLE_LOOP = (
-    f"for i, column in {values.NUMBERED.format(var='{out}')}.items():\n"
-    "    if not isinstance(column.dtype, pd.ArrowDtype) or str(column.dtype.pyarrow_dtype) in (\n"
+    f"for {{position}}, {{column}} in {values.NUMBERED.format(var='{out}')}.items():\n"
+    "    if not isinstance({column}.dtype, pd.ArrowDtype)"
+    " or str({column}.dtype.pyarrow_dtype) in (\n"
     '        "int8", "int16", "int32", "int64",\n'
     '        "uint8", "uint16", "uint32", "uint64",\n'
     '        "bool", "float", "double", "string", "large_string",\n'
     "    ):\n"
-    '        {out}.isetitem(i, column.convert_dtypes(dtype_backend="numpy_nullable"))'
+    '        {out}.isetitem({position}, {column}.convert_dtypes(dtype_backend="numpy_nullable"))'
 )
 
 
@@ -371,22 +372,100 @@ class ConvertDtypes(base.CallOp):
 
     @classmethod
     def apply(cls, params: Params, *inputs: Frame) -> Frame:
-        if params.dtype_backend != "numpy_nullable":
-            return super().apply(params, *inputs)
-        frame = inputs[0]
-        converted = {
-            i: column.convert_dtypes(dtype_backend="numpy_nullable")
-            for i, column in values.numbered(frame).items()
-            if _is_nullable_convertible(column.dtype)
-        }
-        return values.set_by_position(frame, converted)
+        source = inputs[0]
+        if params.dtype_backend == "numpy_nullable":
+            columns = {
+                i: column.convert_dtypes(dtype_backend="numpy_nullable")
+                for i, column in values.numbered(source).items()
+                if _is_nullable_convertible(column.dtype)
+            }
+            converted = values.set_by_position(source, columns)
+        else:
+            converted = super().apply(params, *inputs)
+        # Compare the source object columns by position, preserving the nullable Arrow
+        # exceptions above. Reject rounding rather than silently changing an identifier.
+        for position, dtype in enumerate(source.dtypes):
+            if not pd.api.types.is_object_dtype(dtype):
+                continue
+            before = source.iloc[:, position].tolist()
+            after = converted.iloc[:, position].tolist()
+            for original, inferred in zip(before, after, strict=True):
+                if (
+                    pd.api.types.is_integer(original)
+                    and abs(int(original)) > 2**53
+                    and not (
+                        (pd.api.types.is_integer(inferred) and int(inferred) == int(original))
+                        or (pd.api.types.is_float(inferred) and float(inferred) == int(original))
+                    )
+                ):
+                    msg = (
+                        f"{source.columns[position]!r}: {original} would become {inferred}"
+                        " when inferring data types"
+                    )
+                    raise base.OpError(msg)
+        return converted
+
+    @staticmethod
+    def _locals(used: set[str]) -> tuple[str, str, str, str, str]:
+        names = []
+        for prefix in ("converted", "position", "original", "inferred", "column"):
+            name = prefix
+            counter = 2
+            while name in used:
+                name = f"{prefix}{counter}"
+                counter += 1
+            names.append(name)
+            used.add(name)
+        return names[0], names[1], names[2], names[3], names[4]
 
     @classmethod
-    def to_code(cls, params: Params, inputs: Sequence[str], output: str) -> str:
-        if params.dtype_backend != "numpy_nullable":
-            return super().to_code(params, inputs, output)
-        loop = _NULLABLE_LOOP.format(out=output)
-        return f"{output} = {inputs[0]}.copy(deep=False)\n{loop}"
+    def to_code(
+        cls,
+        params: Params,
+        inputs: Sequence[str],
+        output: str,
+        *,
+        local_names: tuple[str, str, str, str, str] | None = None,
+    ) -> str:
+        source = inputs[0]
+        converted, position, original, inferred, column = local_names or cls._locals({
+            source,
+            output,
+        })
+        if params.dtype_backend == "numpy_nullable":
+            # Preserve #120: convert supported columns positionally and leave the other
+            # Arrow extension types alone, in a temporary frame that is never exposed on error.
+            loop = _NULLABLE_LOOP.format(out=converted, position=position, column=column)
+            prefix = f"{converted} = {source}.copy(deep=False)\n{loop}"
+        else:
+            prefix = super().to_code(params, inputs, converted)
+        return (
+            f"{prefix}\n"
+            f"for {position} in range({source}.shape[1]):\n"
+            f"    if not pd.api.types.is_object_dtype({source}.dtypes.iloc[{position}]):\n"
+            "        continue\n"
+            f"    for {original}, {inferred} in zip({source}.iloc[:, {position}].tolist(), "
+            f"{converted}.iloc[:, {position}].tolist(), strict=True):\n"
+            f"        if pd.api.types.is_integer({original}) and abs(int({original})) > 2**53"
+            " and not (\n"
+            f"            (pd.api.types.is_integer({inferred}) and "
+            f"int({inferred}) == int({original}))\n"
+            f"            or (pd.api.types.is_float({inferred}) and "
+            f"float({inferred}) == int({original}))\n"
+            "        ):\n"
+            f'            raise ValueError(f"{{{source}.columns[{position}]!r}}: '
+            f"{{{original}}} would become "
+            f'{{{inferred}}} when inferring data types")\n'
+            f"{output} = {converted}"
+        )
+
+    @classmethod
+    def to_code_block(
+        cls, params: Params, inputs: Sequence[str], output: str, used: set[str]
+    ) -> str:
+        locals_ = cls._locals(used | set(inputs) | {output})
+        used.update(locals_)
+        return cls.to_code(params, inputs, output, local_names=locals_)
 
     @classmethod
     def from_code(cls, stmt: ast.stmt, bound: Mapping[str, Any]) -> base.Match | None:
@@ -396,20 +475,82 @@ class ConvertDtypes(base.CallOp):
         return found
 
     @classmethod
-    def from_block(cls, stmts: Sequence[ast.stmt], bound: Mapping[str, Any]) -> base.Match | None:
-        found = super().from_block(stmts, bound)
-        if found is not None:
-            return found
-        copy = base.assignment(stmts[0]) if len(stmts) == 2 else None  # noqa: PLR2004
-        match copy:
+    def _guard_names(cls, loop: ast.stmt) -> tuple[str, str, str] | None:
+        if (
+            not isinstance(loop, ast.For)
+            or not isinstance(loop.target, ast.Name)
+            or len(loop.body) != 2  # noqa: PLR2004
+            or not isinstance(inner := loop.body[1], ast.For)
+            or not isinstance(inner.target, ast.Tuple)
+            or len(inner.target.elts) != 2  # noqa: PLR2004
+            or not isinstance(original := inner.target.elts[0], ast.Name)
+            or not isinstance(inferred := inner.target.elts[1], ast.Name)
+        ):
+            return None
+        return loop.target.id, original.id, inferred.id
+
+    @classmethod
+    def _copy_source(cls, stmt: ast.stmt, bound: Mapping[str, Any]) -> tuple[str, str] | None:
+        match base.assignment(stmt):
             case (output, ast.Call(func=ast.Attribute(value=ast.Name(id=frame)))) if frame in bound:
-                pass
+                return output, frame
             case _:
                 return None
-        params = cls.Params(dtype_backend="numpy_nullable")
-        if not base.same_block(stmts, cls.to_code(params, [frame], output)):
+
+    @classmethod
+    def from_block(  # noqa: PLR0911
+        cls, stmts: Sequence[ast.stmt], bound: Mapping[str, Any]
+    ) -> base.Match | None:
+        if len(stmts) == 2:  # noqa: PLR2004
+            # Keep recognising the unguarded #120 block exported by older versions.
+            copy = cls._copy_source(stmts[0], bound)
+            if copy is not None:
+                output, frame = copy
+                legacy = f"{output} = {frame}.copy(deep=False)\n" + _NULLABLE_LOOP.format(
+                    out=output, position="i", column="column"
+                )
+                if base.same_block(stmts, legacy):
+                    return base.Match(cls.Params(dtype_backend="numpy_nullable"), (frame,), output)
+        if len(stmts) not in (3, 4):
+            return super().from_block(stmts, bound)
+        names = cls._guard_names(stmts[-2])
+        last = base.assignment(stmts[-1])
+        if names is None or last is None or not isinstance(last[1], ast.Name):
             return None
-        return base.Match(params, (frame,), output)
+        position, original, inferred = names
+        output, converted = last[0], last[1].id
+        if len(stmts) == 4:  # noqa: PLR2004
+            copy = cls._copy_source(stmts[0], bound)
+            if copy is None or copy[0] != converted:
+                return None
+            match stmts[1]:
+                case ast.For(target=ast.Tuple(elts=[ast.Name(id=pos), ast.Name(id=column)])) if (
+                    pos == position
+                ):
+                    pass
+                case _:
+                    return None
+            params = cls.Params(dtype_backend="numpy_nullable")
+            inputs = (copy[1],)
+            locals_ = (converted, position, original, inferred, column)
+        else:
+            first = cls.from_code(stmts[0], bound)
+            if first is None or first.output != converted:
+                return None
+            params = cast("ConvertDtypes.Params", first.params)
+            inputs = first.inputs
+            locals_ = (
+                converted,
+                position,
+                original,
+                inferred,
+                cls._locals(set(bound) | {output, converted, position, original, inferred})[-1],
+            )
+        if len(set(locals_)) != len(locals_) or set(locals_) & (set(bound) | {output}):
+            return None
+        if not base.same_block(stmts, cls.to_code(params, inputs, output, local_names=locals_)):
+            return None
+        return base.Match(params, inputs, output)
 
 
 class Downcast(base.Op):

@@ -47,17 +47,44 @@ GOLDEN = {
     "add_suffix": 'df = df.add_suffix("_1")',
     "select_dtypes": 'df = df.select_dtypes(include=["number"])',
     "select_dtypes_exclude": 'df = df.select_dtypes(exclude=["number", "category"])',
-    "convert_dtypes": 'df = df.convert_dtypes(dtype_backend="pyarrow")',
+    "convert_dtypes": (
+        'converted = df.convert_dtypes(dtype_backend="pyarrow")\n'
+        "for position in range(df.shape[1]):\n"
+        "    if not pd.api.types.is_object_dtype(df.dtypes.iloc[position]):\n"
+        "        continue\n"
+        "    for original, inferred in zip(df.iloc[:, position].tolist(), "
+        "converted.iloc[:, position].tolist(), strict=True):\n"
+        "        if pd.api.types.is_integer(original) and abs(int(original)) > 2**53 and not (\n"
+        "            (pd.api.types.is_integer(inferred) and int(inferred) == int(original))\n"
+        "            or (pd.api.types.is_float(inferred) and float(inferred) == int(original))\n"
+        "        ):\n"
+        '            raise ValueError(f"{df.columns[position]!r}: {original} would become '
+        '{inferred} when inferring data types")\n'
+        "df = converted"
+    ),
     "convert_dtypes_numpy": (
-        "df = df.copy(deep=False)\n"
-        "for i, column in df.set_axis(range(df.shape[1]), axis=1).items():\n"
+        "converted = df.copy(deep=False)\n"
+        "for position, column in converted.set_axis(range(converted.shape[1]), axis=1).items():\n"
         "    if not isinstance(column.dtype, pd.ArrowDtype)"
         " or str(column.dtype.pyarrow_dtype) in (\n"
         '        "int8", "int16", "int32", "int64",\n'
         '        "uint8", "uint16", "uint32", "uint64",\n'
         '        "bool", "float", "double", "string", "large_string",\n'
         "    ):\n"
-        '        df.isetitem(i, column.convert_dtypes(dtype_backend="numpy_nullable"))'
+        "        converted.isetitem(position, "
+        'column.convert_dtypes(dtype_backend="numpy_nullable"))\n'
+        "for position in range(df.shape[1]):\n"
+        "    if not pd.api.types.is_object_dtype(df.dtypes.iloc[position]):\n"
+        "        continue\n"
+        "    for original, inferred in zip(df.iloc[:, position].tolist(), "
+        "converted.iloc[:, position].tolist(), strict=True):\n"
+        "        if pd.api.types.is_integer(original) and abs(int(original)) > 2**53 and not (\n"
+        "            (pd.api.types.is_integer(inferred) and int(inferred) == int(original))\n"
+        "            or (pd.api.types.is_float(inferred) and float(inferred) == int(original))\n"
+        "        ):\n"
+        '            raise ValueError(f"{df.columns[position]!r}: {original} would become '
+        '{inferred} when inferring data types")\n'
+        "df = converted"
     ),
     "downcast": (
         'df = df.assign(**df[["k", "i"]].apply(\n'
