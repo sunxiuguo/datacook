@@ -2030,17 +2030,62 @@ class InlineData(base.Op):
                 for k, col in data.items()
             }
 
+    @staticmethod
+    def _exact_integer_dtype(values: list[Any]) -> str | None:
+        """Avoid floating-point inference when it can lose the digits of an integer.
+
+        Force a nullable integer array for affected numeric columns. A fractional number
+        or out-of-range integer that cannot coexist in that array raises instead of rounding.
+        Non-numeric mixed columns keep pandas' ordinary object inference.
+        """
+        present = [value for value in values if value is not None]
+        integers = [int(value) for value in present if pd.api.types.is_integer(value)]
+        if not any(abs(value) > _EXACT_FLOAT_INTEGERS for value in integers):
+            return None
+        if not all(pd.api.types.is_integer(v) or pd.api.types.is_float(v) for v in present):
+            return None
+        mixed = len(integers) != len(present)
+        if mixed:
+            # Exactly representable integer values may coexist with floats as before.
+            if not any(
+                abs(v) > _EXACT_FLOAT_INTEGERS and (abs(v) >= 2**64 or float(v) != v)
+                for v in integers
+            ):
+                return None
+        elif len(present) == len(values):
+            return None  # no gaps, no float inference
+        return "UInt64" if min(integers) >= 0 and max(integers) >= 2**63 else "Int64"
+
     @classmethod
     def apply(cls, params: Params, *inputs: Frame) -> Frame:
-        return pd.DataFrame(params.data).convert_dtypes(dtype_backend="pyarrow")
+        data: dict[str, Any] = {}
+        for name, values in params.data.items():
+            dtype = cls._exact_integer_dtype(values)
+            try:
+                data[name] = pd.array(values, dtype=dtype) if dtype else values
+            except (ValueError, TypeError, OverflowError) as e:
+                msg = f"{name!r}: cannot preserve long integer digits with these values: {e}"
+                raise base.OpError(msg) from e
+        return pd.DataFrame(data).convert_dtypes(dtype_backend="pyarrow")
 
     @classmethod
     def to_code(cls, params: Params, inputs: Sequence[str], output: str) -> str:
-        data = base.literal(params.data)
+        if not any(cls._exact_integer_dtype(values) for values in params.data.values()):
+            data = base.literal(params.data)
+        else:
+            entries = []
+            for name, values in params.data.items():
+                value = base.literal(values)
+                if dtype := cls._exact_integer_dtype(values):
+                    value = f"pd.array({value}, dtype={base.literal(dtype)})"
+                entries.append(f"{base.literal(name)}: {value}")
+            data = "{" + ", ".join(entries) + "}"
         return f'{output} = pd.DataFrame({data}).convert_dtypes(dtype_backend="pyarrow")'
 
     @classmethod
-    def from_code(cls, stmt: ast.stmt, bound: Mapping[str, Any]) -> base.Match | None:
+    def from_code(  # noqa: PLR0911
+        cls, stmt: ast.stmt, bound: Mapping[str, Any]
+    ) -> base.Match | None:
         assign = base.assignment(stmt)
         if assign is None:
             return None
@@ -2054,8 +2099,27 @@ class InlineData(base.Op):
             and len(value.func.value.args) == 1
         ):
             return None
+        raw = value.func.value.args[0]
         try:
-            data = base.literal_value(value.func.value.args[0])
+            data = base.literal_value(raw)
         except ValueError:
-            return None
+            if not isinstance(raw, ast.Dict):
+                return None
+            data = {}
+            try:
+                for key, item in zip(raw.keys, raw.values, strict=True):
+                    if key is None:
+                        return None
+                    name = base.literal_value(key)
+                    if isinstance(item, ast.Call) and base.dotted_name(item.func) == "pd.array":
+                        if len(item.args) != 1:
+                            return None
+                        item = item.args[0]
+                    data[name] = base.literal_value(item)
+            except ValueError:
+                return None
+            params = cls.Params(data=data)
+            if not base.same_block([stmt], cls.to_code(params, [], output)):
+                return None
+            return base.Match(params, (), output)
         return base.Match(cls.Params(data=data), (), output)

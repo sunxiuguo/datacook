@@ -47,8 +47,36 @@ GOLDEN = {
     "add_suffix": 'df = df.add_suffix("_1")',
     "select_dtypes": 'df = df.select_dtypes(include=["number"])',
     "select_dtypes_exclude": 'df = df.select_dtypes(exclude=["number", "category"])',
-    "convert_dtypes": 'df = df.convert_dtypes(dtype_backend="pyarrow")',
-    "convert_dtypes_numpy": 'df = df.convert_dtypes(dtype_backend="numpy_nullable")',
+    "convert_dtypes": (
+        'converted = df.convert_dtypes(dtype_backend="pyarrow")\n'
+        "for position in range(df.shape[1]):\n"
+        "    if not pd.api.types.is_object_dtype(df.dtypes.iloc[position]):\n"
+        "        continue\n"
+        "    for original, inferred in zip(df.iloc[:, position].tolist(), "
+        "converted.iloc[:, position].tolist(), strict=True):\n"
+        "        if pd.api.types.is_integer(original) and abs(int(original)) > 2**53 and not (\n"
+        "            (pd.api.types.is_integer(inferred) and int(inferred) == int(original))\n"
+        "            or (pd.api.types.is_float(inferred) and float(inferred) == int(original))\n"
+        "        ):\n"
+        '            raise ValueError(f"{df.columns[position]!r}: {original} would become '
+        '{inferred} when inferring data types")\n'
+        "df = converted"
+    ),
+    "convert_dtypes_numpy": (
+        'converted = df.convert_dtypes(dtype_backend="numpy_nullable")\n'
+        "for position in range(df.shape[1]):\n"
+        "    if not pd.api.types.is_object_dtype(df.dtypes.iloc[position]):\n"
+        "        continue\n"
+        "    for original, inferred in zip(df.iloc[:, position].tolist(), "
+        "converted.iloc[:, position].tolist(), strict=True):\n"
+        "        if pd.api.types.is_integer(original) and abs(int(original)) > 2**53 and not (\n"
+        "            (pd.api.types.is_integer(inferred) and int(inferred) == int(original))\n"
+        "            or (pd.api.types.is_float(inferred) and float(inferred) == int(original))\n"
+        "        ):\n"
+        '            raise ValueError(f"{df.columns[position]!r}: {original} would become '
+        '{inferred} when inferring data types")\n'
+        "df = converted"
+    ),
     "downcast": 'df = df.assign(**df[["k", "i"]].apply(pd.to_numeric, downcast="integer"))',
     "duplicate_columns": 'df = df.assign(**df[["x", "s"]].add_suffix("_copy"))',
     "combine_columns": (

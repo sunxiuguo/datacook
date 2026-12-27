@@ -6,7 +6,7 @@ import gzip
 import json
 import os
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 import zipfile
 
 import pandas as pd
@@ -755,3 +755,88 @@ def test_split_code_without_strip_stays_custom_code(session: Session) -> None:
         'df = df.assign(**df["s"].str.split(expand=True).add_prefix("s_"))\n'
     )
     assert parser.parse(code, session.registry).records[1].op_id == "custom_code"
+
+
+@pytest.mark.parametrize("number", [SNOWFLAKE, -SNOWFLAKE, 2**53 + 1, 2**63 + 1])
+def test_inline_data_keeps_long_integer_digits(session: Session, number: int) -> None:
+    record = sources.InlineData.record(data={"id": [number, None], "small": [1, None]})
+    frame = compute(session, record)
+    assert int(frame.iat[0, 0]) == number
+    assert frame["id"].isna().tolist() == [False, True]
+    assert frame["small"].tolist()[0] == 1
+
+
+@pytest.mark.parametrize("backend", ["pyarrow", "numpy_nullable"])
+@pytest.mark.parametrize("number", [SNOWFLAKE, -SNOWFLAKE, 2**53 + 1, 2**63 + 1])
+def test_convert_dtypes_never_rounds_long_object_ids(
+    backend: Literal["pyarrow", "numpy_nullable"], number: int
+) -> None:
+    original = pd.DataFrame({"id": pd.Series([number, None], dtype=object)})
+    params = columns.ConvertDtypes.Params(dtype_backend=backend)
+    with pytest.raises(OpError, match="would become"):
+        columns.ConvertDtypes.apply(params, original)
+    assert original.iat[0, 0] == number
+    namespace = {"pd": pd, "df": original}
+    with pytest.raises(ValueError, match="would become"):
+        exec(columns.ConvertDtypes.to_code(params, ["df"], "df"), namespace)
+
+
+@pytest.mark.parametrize("backend", ["pyarrow", "numpy_nullable"])
+def test_convert_dtypes_keeps_correct_values_and_roundtrips(
+    session: Session, backend: Literal["pyarrow", "numpy_nullable"]
+) -> None:
+    record = sources.InlineData.record(data={"id": [2**53, None], "text": [str(SNOWFLAKE), None]})
+    parent = session.add(record)
+    result = compute(session, columns.ConvertDtypes.record(dtype_backend=backend), parent)
+    assert int(result.iat[0, 0]) == 2**53
+    assert result.iat[0, 1] == str(SNOWFLAKE)
+
+
+@pytest.mark.parametrize("backend", ["pyarrow", "numpy_nullable"])
+def test_convert_dtypes_checks_duplicate_names_by_position(
+    backend: Literal["pyarrow", "numpy_nullable"],
+) -> None:
+    frame = pd.concat(
+        [pd.Series([1, None], dtype=object), pd.Series([SNOWFLAKE, None], dtype=object)], axis=1
+    )
+    frame.columns = ["id", "id"]
+    params = columns.ConvertDtypes.Params(dtype_backend=backend)
+    with pytest.raises(OpError, match="would become"):
+        columns.ConvertDtypes.apply(params, frame)
+    assert frame.iat[0, 1] == SNOWFLAKE
+    code = columns.ConvertDtypes.to_code_block(
+        params, ["converted"], "converted", {"converted", "position", "original", "inferred"}
+    )
+    namespace = {"pd": pd, "converted": frame}
+    with pytest.raises(ValueError, match="would become"):
+        exec(code, namespace)
+    assert namespace["converted"] is frame
+
+
+@pytest.mark.parametrize("backend", ["pyarrow", "numpy_nullable"])
+def test_convert_dtypes_does_not_refuse_exact_large_ints(
+    backend: Literal["pyarrow", "numpy_nullable"],
+) -> None:
+    number = 2**53 + 2
+    frame = pd.DataFrame({"id": pd.Series([number, None], dtype=object)})
+    params = columns.ConvertDtypes.Params(dtype_backend=backend)
+    result = columns.ConvertDtypes.apply(params, frame)
+    assert int(result.iat[0, 0]) == number
+    namespace: dict[str, Any] = {"pd": pd, "df": frame}
+    exec(columns.ConvertDtypes.to_code(params, ["df"], "out"), namespace)
+    pd.testing.assert_frame_equal(result, namespace["out"])
+
+
+def test_inline_data_refuses_unsafe_mixed_numeric_values() -> None:
+    params = sources.InlineData.Params(data={"id": [SNOWFLAKE, 1.25, None]})
+    with pytest.raises(OpError, match="cannot preserve long integer digits"):
+        sources.InlineData.apply(params)
+    code = sources.InlineData.to_code(params, [], "df")
+    with pytest.raises((TypeError, ValueError, OverflowError)):
+        exec(code, {"pd": pd})
+
+
+def test_inline_data_preserves_large_ids_with_whole_float_and_missing(session: Session) -> None:
+    result = compute(session, sources.InlineData.record(data={"id": [SNOWFLAKE, 1.0, None]}))
+    assert int(result.iat[0, 0]) == SNOWFLAKE
+    assert int(result.iat[1, 0]) == 1

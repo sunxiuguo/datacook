@@ -323,6 +323,8 @@ class SelectDtypes(base.CallOp):
 
 
 class ConvertDtypes(base.CallOp):
+    """Infer pandas dtypes, rejecting any rounding of long integers in object columns."""
+
     id = "convert_dtypes"
     title = _("Infer data types")
     description = _(
@@ -336,6 +338,119 @@ class ConvertDtypes(base.CallOp):
 
     class Params(base.Params):
         dtype_backend: Literal["pyarrow", "numpy_nullable"] = Field("pyarrow", title=N_("Backend"))
+
+    @classmethod
+    def apply(cls, params: Any, *inputs: Frame) -> Frame:
+        source = inputs[0]
+        converted = super().apply(params, *inputs)
+        for position, dtype in enumerate(source.dtypes):
+            if not pd.api.types.is_object_dtype(dtype):
+                continue
+            before = source.iloc[:, position].tolist()
+            after = converted.iloc[:, position].tolist()
+            for original, inferred in zip(before, after, strict=True):
+                if (
+                    pd.api.types.is_integer(original)
+                    and abs(int(original)) > 2**53
+                    and not (
+                        (pd.api.types.is_integer(inferred) and int(inferred) == int(original))
+                        or (pd.api.types.is_float(inferred) and float(inferred) == int(original))
+                    )
+                ):
+                    msg = (
+                        f"{source.columns[position]!r}: {original} would become {inferred}"
+                        " when inferring data types"
+                    )
+                    raise base.OpError(msg)
+        return converted
+
+    @staticmethod
+    def _locals(used: set[str]) -> tuple[str, str, str, str]:
+        names = []
+        for prefix in ("converted", "position", "original", "inferred"):
+            name = prefix
+            counter = 2
+            while name in used:
+                name = f"{prefix}{counter}"
+                counter += 1
+            names.append(name)
+            used.add(name)
+        return names[0], names[1], names[2], names[3]
+
+    @classmethod
+    def to_code(
+        cls,
+        params: Any,
+        inputs: Sequence[str],
+        output: str,
+        *,
+        local_names: tuple[str, str, str, str] | None = None,
+    ) -> str:
+        source = inputs[0]
+        converted, position, original, inferred = local_names or cls._locals({source, output})
+        return (
+            f"{converted} = {source}.convert_dtypes("
+            f"dtype_backend={base.literal(params.dtype_backend)})\n"
+            f"for {position} in range({source}.shape[1]):\n"
+            f"    if not pd.api.types.is_object_dtype({source}.dtypes.iloc[{position}]):\n"
+            "        continue\n"
+            f"    for {original}, {inferred} in zip({source}.iloc[:, {position}].tolist(), "
+            f"{converted}.iloc[:, {position}].tolist(), strict=True):\n"
+            f"        if pd.api.types.is_integer({original}) and abs(int({original})) > 2**53"
+            " and not (\n"
+            f"            (pd.api.types.is_integer({inferred}) and "
+            f"int({inferred}) == int({original}))\n"
+            f"            or (pd.api.types.is_float({inferred}) and "
+            f"float({inferred}) == int({original}))\n"
+            "        ):\n"
+            f'            raise ValueError(f"{{{source}.columns[{position}]!r}}: '
+            f"{{{original}}} would become "
+            f'{{{inferred}}} when inferring data types")\n'
+            f"{output} = {converted}"
+        )
+
+    @classmethod
+    def to_code_block(
+        cls,
+        params: Any,
+        inputs: Sequence[str],
+        output: str,
+        used: set[str],
+    ) -> str:
+        locals_ = cls._locals(used | set(inputs) | {output})
+        used.update(locals_)
+        return cls.to_code(params, inputs, output, local_names=locals_)
+
+    @classmethod
+    def from_block(cls, stmts: Sequence[ast.stmt], bound: Mapping[str, Any]) -> base.Match | None:
+        if len(stmts) != 3:  # noqa: PLR2004
+            return super().from_block(stmts, bound)
+        first = super().from_code(stmts[0], bound)
+        last = base.assignment(stmts[2])
+        loop = stmts[1]
+        if (
+            first is None
+            or last is None
+            or not isinstance(last[1], ast.Name)
+            or last[1].id != first.output
+            or not isinstance(loop, ast.For)
+            or not isinstance(loop.target, ast.Name)
+            or len(loop.body) != 2  # noqa: PLR2004
+            or not isinstance(inner := loop.body[1], ast.For)
+            or not isinstance(inner.target, ast.Tuple)
+            or len(inner.target.elts) != 2  # noqa: PLR2004
+            or not isinstance(original := inner.target.elts[0], ast.Name)
+            or not isinstance(inferred := inner.target.elts[1], ast.Name)
+        ):
+            return None
+        names = (first.output, loop.target.id, original.id, inferred.id)
+        if len(set(names)) != len(names) or set(names) & (set(bound) | {last[0]}):
+            return None
+        if not base.same_block(
+            stmts, cls.to_code(first.params, first.inputs, last[0], local_names=names)
+        ):
+            return None
+        return base.Match(first.params, first.inputs, last[0])
 
 
 class Downcast(base.Op):
